@@ -1,20 +1,17 @@
 
 const { sequelize } = require('../config/db');
 const { QueryTypes } = require('sequelize');
+const { sanitizePlainText, escapeLikeWildcards } = require('../utils/sanitize');
 
 const searchEvents = async (req, res) => {
     try {
-        const keyword = typeof req.query.keyword === 'string'
-            ? req.query.keyword.trim()
-            : '';
+        const keyword = sanitizePlainText(req.query.keyword, 100);
 
         const date = typeof req.query.date === 'string'
             ? req.query.date.trim()
             : '';
 
-        const category = typeof req.query.category === 'string'
-            ? req.query.category.trim()
-            : '';
+        const category = sanitizePlainText(req.query.category, 100);
 
         const sort = typeof req.query.sort === 'string'
             ? req.query.sort.trim()
@@ -63,15 +60,15 @@ const searchEvents = async (req, res) => {
         if (keyword) {
             conditions.push(`
                 (
-                    e.title LIKE :keyword
-                    OR e.description LIKE :keyword
-                    OR e.category LIKE :keyword
-                    OR v.name LIKE :keyword
-                    OR v.location LIKE :keyword
+                    e.title LIKE :keyword ESCAPE '\\\\'
+                    OR e.description LIKE :keyword ESCAPE '\\\\'
+                    OR e.category LIKE :keyword ESCAPE '\\\\'
+                    OR v.name LIKE :keyword ESCAPE '\\\\'
+                    OR v.location LIKE :keyword ESCAPE '\\\\'
                 )
             `);
 
-            replacements.keyword = `%${keyword}%`;
+            replacements.keyword = `%${escapeLikeWildcards(keyword)}%`;
         }
 
         // Filter by date
@@ -144,8 +141,7 @@ const searchEvents = async (req, res) => {
 
         return res.status(500).json({
             success: false,
-            message: 'Error searching events',
-            error: error.message
+            message: 'Error searching events'
         });
     }
 };

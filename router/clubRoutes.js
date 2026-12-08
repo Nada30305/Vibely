@@ -4,6 +4,7 @@ const router = express.Router();
 
 const {
   getClubs,
+  getClubById,
   createClub,
   updateClub,
   deleteClub
@@ -11,16 +12,19 @@ const {
 
 const verifyToken = require('../middelware/authMiddleware');
 
-// GET ALL CLUBS
-router.get('/', verifyToken, getClubs);
+// GET ALL CLUBS – public so the home page can list clubs without login
+router.get('/', getClubs);
 
-// CREATE CLUB
+// GET SINGLE CLUB BY ID – public
+router.get('/:id', getClubById);
+
+// CREATE CLUB – requires auth
 router.post('/', verifyToken, createClub);
 
-// UPDATE CLUB
+// UPDATE CLUB – requires auth
 router.put('/:id', verifyToken, updateClub);
 
-// DELETE CLUB
+// DELETE CLUB – requires auth
 router.delete('/:id', verifyToken, deleteClub);
 
 module.exports = router;

@@ -1,31 +1,61 @@
 const { QueryTypes } = require("sequelize");
 const { randomUUID } = require("crypto");
+const QRCode = require("qrcode");
 
 const { sequelize } = require("../config/db");
 const Ticket = require("../model/ticket");
 
+async function generateTicketQr(ticketCode) {
+  if (!ticketCode) return null;
+  return QRCode.toDataURL(String(ticketCode), {
+    width: 240,
+    margin: 2,
+    errorCorrectionLevel: "M",
+    color: {
+      dark: "#3E2618",
+      light: "#FFFFFF",
+    },
+  });
+}
+
 // ==========================================
-// 1. CREATE TICKET + BOOKING
+// 1. CREATE TICKET + BOOKING (max 3 per user per event)
 // ==========================================
+
+const MAX_TICKETS_PER_USER_EVENT = 3;
 
 exports.createTicket = async (req, res) => {
   const transaction = await sequelize.transaction();
 
   try {
-    const { event_id } = req.body;
-    const user_id = req.user?.id || req.body.user_id;
+    const event_id = Number(req.body.event_id);
+    const quantity = req.body.quantity === undefined ? 1 : Number(req.body.quantity);
+    const user_id = Number(req.user?.id);
 
-    if (!user_id || !event_id) {
+    if (!user_id) {
       await transaction.rollback();
-
-      return res.status(400).json({
-        message: "user_id and event_id are required",
+      return res.status(401).json({
+        message: "Authentication required",
       });
     }
 
-    // Lock event to prevent simultaneous overbooking
+    if (!Number.isInteger(event_id) || event_id <= 0) {
+      await transaction.rollback();
+      return res.status(400).json({
+        message: "Valid event_id is required",
+      });
+    }
+
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_TICKETS_PER_USER_EVENT) {
+      await transaction.rollback();
+      return res.status(400).json({
+        message: `Ticket quantity must be between 1 and ${MAX_TICKETS_PER_USER_EVENT}.`,
+      });
+    }
+
+    // Lock event row to prevent simultaneous overbooking
     const events = await sequelize.query(
-      `SELECT id, available_seats
+      `SELECT id, capacity, available_seats, status
        FROM events
        WHERE id = :event_id
        FOR UPDATE`,
@@ -38,20 +68,26 @@ exports.createTicket = async (req, res) => {
 
     if (events.length === 0) {
       await transaction.rollback();
-
       return res.status(404).json({
         message: "Event not found",
       });
     }
 
-    // Prevent duplicate active booking
+    if (events[0].status !== "published") {
+      await transaction.rollback();
+      return res.status(400).json({
+        message: "Cannot book a ticket for an unpublished or cancelled event",
+      });
+    }
+
+    // Enforce max 3 active tickets per user, per event (across single or multiple bookings)
     const existingTickets = await sequelize.query(
       `SELECT id
        FROM tickets
        WHERE user_id = :user_id
        AND event_id = :event_id
        AND status = 'booked'
-       LIMIT 1`,
+       FOR UPDATE`,
       {
         replacements: { user_id, event_id },
         type: QueryTypes.SELECT,
@@ -59,54 +95,81 @@ exports.createTicket = async (req, res) => {
       }
     );
 
-    if (existingTickets.length > 0) {
-      await transaction.rollback();
+    const existingCount = existingTickets.length;
 
+    if (existingCount >= MAX_TICKETS_PER_USER_EVENT) {
+      await transaction.rollback();
       return res.status(409).json({
-        message: "You already have an active ticket for this event",
+        message: `You have reached the maximum limit of ${MAX_TICKETS_PER_USER_EVENT} tickets for this event.`,
       });
     }
 
-    // Check available seats
-    if (events[0].available_seats <= 0) {
+    if (existingCount + quantity > MAX_TICKETS_PER_USER_EVENT) {
+      const remainingAllowed = MAX_TICKETS_PER_USER_EVENT - existingCount;
       await transaction.rollback();
+      return res.status(400).json({
+        message: `You already have ${existingCount} ticket(s) for this event. You can book at most ${remainingAllowed} more (max ${MAX_TICKETS_PER_USER_EVENT} per user).`,
+      });
+    }
 
+    // Check available seats for requested quantity
+    const availableSeats = Number(events[0].available_seats);
+    if (availableSeats <= 0) {
+      await transaction.rollback();
       return res.status(400).json({
         message: "No available seats",
       });
     }
 
-    // Decrease available seats
+    if (availableSeats < quantity) {
+      await transaction.rollback();
+      return res.status(400).json({
+        message: `Only ${availableSeats} seat(s) remaining for this event.`,
+      });
+    }
+
+    // Decrease available seats atomically by quantity
     await sequelize.query(
       `UPDATE events
-       SET available_seats = available_seats - 1
+       SET available_seats = available_seats - :quantity
        WHERE id = :event_id
-       AND available_seats > 0`,
+       AND available_seats >= :quantity`,
       {
-        replacements: { event_id },
+        replacements: { event_id, quantity },
         transaction,
       }
     );
 
-    // Generate unique ticket code
-    const ticket_code = "VIB-" + randomUUID();
-
-    // Create ticket
-    const ticket = await Ticket.create(
-      {
-        user_id,
-        event_id,
-        ticket_code,
-        status: "booked",
-      },
-      { transaction }
-    );
+    // Create each ticket with its own unique ticket_code and unique QR code
+    const createdTickets = [];
+    for (let i = 0; i < quantity; i++) {
+      const ticket_code = "VIB-" + randomUUID();
+      const ticket = await Ticket.create(
+        {
+          user_id,
+          event_id,
+          ticket_code,
+          status: "booked",
+        },
+        { transaction }
+      );
+      const qr_code = await generateTicketQr(ticket.ticket_code);
+      createdTickets.push({
+        ...ticket.toJSON(),
+        qr_code,
+      });
+    }
 
     await transaction.commit();
 
     return res.status(201).json({
-      message: "Ticket booked successfully",
-      ticket,
+      message: quantity === 1
+        ? "Ticket booked successfully"
+        : `${quantity} tickets booked successfully`,
+      quantity,
+      total_booked_for_event: existingCount + quantity,
+      ticket: createdTickets[0],
+      tickets: createdTickets,
     });
   } catch (error) {
     if (!transaction.finished) {
@@ -117,7 +180,6 @@ exports.createTicket = async (req, res) => {
 
     return res.status(500).json({
       message: "Booking failed",
-      error: error.message,
     });
   }
 };
@@ -128,11 +190,10 @@ exports.createTicket = async (req, res) => {
 
 exports.getMyTickets = async (req, res) => {
   try {
-    const user_id = req.query.user_id || req.user?.id;
-
+    const user_id = Number(req.user?.id);
     if (!user_id) {
-      return res.status(400).json({
-        message: "user_id is required",
+      return res.status(401).json({
+        message: "Authentication required",
       });
     }
 
@@ -140,9 +201,15 @@ exports.getMyTickets = async (req, res) => {
       `SELECT
           t.*,
           e.title AS event_title,
-          e.start_date
+          e.start_date,
+          e.end_date,
+          e.category,
+          e.status AS event_status,
+          v.name AS venue_name,
+          v.location AS location
        FROM tickets t
        INNER JOIN events e ON t.event_id = e.id
+       LEFT JOIN venues v ON e.venue_id = v.id
        WHERE t.user_id = :user_id
        ORDER BY t.booked_at DESC`,
       {
@@ -151,13 +218,19 @@ exports.getMyTickets = async (req, res) => {
       }
     );
 
-    return res.status(200).json(tickets);
+    const ticketsWithQr = await Promise.all(
+      tickets.map(async (t) => ({
+        ...t,
+        qr_code: await generateTicketQr(t.ticket_code),
+      }))
+    );
+
+    return res.status(200).json(ticketsWithQr);
   } catch (error) {
     console.error("GET MY TICKETS ERROR:", error);
 
     return res.status(500).json({
       message: "Failed to retrieve tickets",
-      error: error.message,
     });
   }
 };
@@ -168,15 +241,23 @@ exports.getMyTickets = async (req, res) => {
 
 exports.getTicketById = async (req, res) => {
   try {
-    const { id } = req.params;
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        message: "Invalid ticket id",
+      });
+    }
 
     const tickets = await sequelize.query(
       `SELECT
           t.*,
           e.title AS event_title,
-          e.start_date
+          e.start_date,
+          v.name AS venue_name,
+          v.location AS location
        FROM tickets t
        INNER JOIN events e ON t.event_id = e.id
+       LEFT JOIN venues v ON e.venue_id = v.id
        WHERE t.id = :id`,
       {
         replacements: { id },
@@ -190,13 +271,25 @@ exports.getTicketById = async (req, res) => {
       });
     }
 
-    return res.status(200).json(tickets[0]);
+    const ticket = tickets[0];
+    const isAdmin = req.user?.role === "admin";
+    if (!isAdmin && Number(ticket.user_id) !== Number(req.user?.id)) {
+      return res.status(403).json({
+        message: "You are not authorized to view this ticket",
+      });
+    }
+
+    const qr_code = await generateTicketQr(ticket.ticket_code);
+
+    return res.status(200).json({
+      ...ticket,
+      qr_code,
+    });
   } catch (error) {
     console.error("GET TICKET ERROR:", error);
 
     return res.status(500).json({
       message: "Failed to retrieve ticket",
-      error: error.message,
     });
   }
 };
@@ -215,6 +308,13 @@ exports.updateTicket = async (req, res) => {
     if (!ticket) {
       return res.status(404).json({
         message: "Ticket not found",
+      });
+    }
+
+    const isAdmin = req.user?.role === "admin";
+    if (!isAdmin && Number(ticket.user_id) !== Number(req.user?.id)) {
+      return res.status(403).json({
+        message: "You are not authorized to update this ticket",
       });
     }
 
@@ -243,7 +343,6 @@ exports.updateTicket = async (req, res) => {
 
     return res.status(500).json({
       message: "Failed to update ticket",
-      error: error.message,
     });
   }
 };
@@ -256,7 +355,13 @@ exports.cancelTicket = async (req, res) => {
   const transaction = await sequelize.transaction();
 
   try {
-    const { id } = req.params;
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      await transaction.rollback();
+      return res.status(400).json({
+        message: "Invalid ticket id",
+      });
+    }
 
     // Lock ticket
     const ticket = await Ticket.findByPk(id, {
@@ -266,27 +371,43 @@ exports.cancelTicket = async (req, res) => {
 
     if (!ticket) {
       await transaction.rollback();
-
       return res.status(404).json({
         message: "Ticket not found",
       });
     }
 
+    const isAdmin = req.user?.role === "admin";
+    if (!isAdmin && Number(ticket.user_id) !== Number(req.user?.id)) {
+      await transaction.rollback();
+      return res.status(403).json({
+        message: "You are not authorized to cancel this ticket",
+      });
+    }
+
     if (ticket.status === "cancelled") {
       await transaction.rollback();
-
       return res.status(400).json({
         message: "Ticket is already cancelled",
       });
     }
 
+    // Lock event row before restoring seat
+    await sequelize.query(
+      `SELECT id FROM events WHERE id = :event_id FOR UPDATE`,
+      {
+        replacements: { event_id: ticket.event_id },
+        type: QueryTypes.SELECT,
+        transaction,
+      }
+    );
+
     // Change ticket status
     await ticket.update({ status: "cancelled" }, { transaction });
 
-    // Return one seat to the event
+    // Return one seat to the event without exceeding capacity
     await sequelize.query(
       `UPDATE events
-       SET available_seats = available_seats + 1
+       SET available_seats = LEAST(capacity, available_seats + 1)
        WHERE id = :event_id`,
       {
         replacements: {
@@ -311,7 +432,6 @@ exports.cancelTicket = async (req, res) => {
 
     return res.status(500).json({
       message: "Failed to cancel ticket",
-      error: error.message,
     });
   }
 };
@@ -324,7 +444,13 @@ exports.deleteTicket = async (req, res) => {
   const transaction = await sequelize.transaction();
 
   try {
-    const { id } = req.params;
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      await transaction.rollback();
+      return res.status(400).json({
+        message: "Invalid ticket id",
+      });
+    }
 
     const ticket = await Ticket.findByPk(id, {
       transaction,
@@ -333,17 +459,33 @@ exports.deleteTicket = async (req, res) => {
 
     if (!ticket) {
       await transaction.rollback();
-
       return res.status(404).json({
         message: "Ticket not found",
+      });
+    }
+
+    const isAdmin = req.user?.role === "admin";
+    if (!isAdmin && Number(ticket.user_id) !== Number(req.user?.id)) {
+      await transaction.rollback();
+      return res.status(403).json({
+        message: "You are not authorized to delete this ticket",
       });
     }
 
     // Return seat only if ticket is still booked
     if (ticket.status === "booked") {
       await sequelize.query(
+        `SELECT id FROM events WHERE id = :event_id FOR UPDATE`,
+        {
+          replacements: { event_id: ticket.event_id },
+          type: QueryTypes.SELECT,
+          transaction,
+        }
+      );
+
+      await sequelize.query(
         `UPDATE events
-         SET available_seats = available_seats + 1
+         SET available_seats = LEAST(capacity, available_seats + 1)
          WHERE id = :event_id`,
         {
           replacements: {
@@ -370,13 +512,12 @@ exports.deleteTicket = async (req, res) => {
 
     return res.status(500).json({
       message: "Failed to delete ticket",
-      error: error.message,
     });
   }
 };
 
 // ==========================================
-// 7. VERIFY TICKET BY QR CODE
+// 7. VERIFY TICKET BY CODE
 // ==========================================
 
 exports.verifyTicket = async (req, res) => {
@@ -409,18 +550,20 @@ exports.verifyTicket = async (req, res) => {
 
     const ticket = tickets[0];
 
+    const qr_code = await generateTicketQr(ticket.ticket_code);
+
     if (ticket.status !== "booked") {
       return res.status(200).json({
         valid: false,
         message: "Ticket cancelled",
-        ticket,
+        ticket: { ...ticket, qr_code },
       });
     }
 
     return res.status(200).json({
       valid: true,
       message: "Ticket is valid",
-      ticket,
+      ticket: { ...ticket, qr_code },
     });
   } catch (error) {
     console.error("VERIFY TICKET ERROR:", error);
@@ -428,7 +571,6 @@ exports.verifyTicket = async (req, res) => {
     return res.status(500).json({
       valid: false,
       message: "Ticket verification failed",
-      error: error.message,
     });
   }
 };

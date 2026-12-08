@@ -1,20 +1,21 @@
 
 const Post = require('../model/post');
 const User = require('../model/user');
+const { sanitizePlainText } = require('../utils/sanitize');
 
 // Create Post
 const createPost = async (req, res) => {
     try {
-        const { content } = req.body;
+        const cleanContent = sanitizePlainText(req.body.content, 2000);
 
-        if (!content || !content.trim()) {
+        if (!cleanContent) {
             return res.status(400).json({
                 message: 'Post content is required'
             });
         }
 
         const newPost = await Post.create({
-            content: content.trim(),
+            content: cleanContent,
             userId: req.user.id
         });
 
@@ -76,7 +77,8 @@ const deletePost = async (req, res) => {
             });
         }
 
-        if (post.userId !== req.user.id) {
+        const isAdmin = req.user?.role === 'admin';
+        if (!isAdmin && Number(post.userId) !== Number(req.user.id)) {
             return res.status(403).json({
                 message: 'You cannot delete this post'
             });

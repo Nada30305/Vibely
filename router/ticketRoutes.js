@@ -1,22 +1,19 @@
+
 const express = require("express");
 const router = express.Router();
 
 const ticketController = require("../controller/ticketcontroller");
-router.get("/verify/:code", ticketController.verifyTicket);
-// Create ticket
-router.post("/", ticketController.createTicket);
+const verifyToken = require("../middelware/authMiddleware");
 
-// Read tickets
+// All ticket routes require authentication
+router.use(verifyToken);
+
+router.get("/verify/:code", ticketController.verifyTicket);
+router.post("/", ticketController.createTicket);
 router.get("/my-tickets", ticketController.getMyTickets);
 router.get("/:id", ticketController.getTicketById);
-
-// Update ticket
 router.put("/:id", ticketController.updateTicket);
-
-// Cancel ticket
 router.patch("/:id/cancel", ticketController.cancelTicket);
-
-// Delete ticket
 router.delete("/:id", ticketController.deleteTicket);
 
 module.exports = router;

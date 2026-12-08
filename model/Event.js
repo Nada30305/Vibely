@@ -54,7 +54,8 @@ const Event = sequelize.define('Event', {
     },
     created_at: {
         type: DataTypes.DATE,
-        allowNull: true
+        allowNull: true,
+        defaultValue: DataTypes.NOW
     }
 }, {
     tableName: 'events',
